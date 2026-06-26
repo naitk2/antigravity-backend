@@ -7,6 +7,8 @@ const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
 const fs = require('fs');
 const path = require('path');
+const nodemailer = require('nodemailer');
+const crypto = require('crypto');
 
 const app = express();
 app.use(cors());
@@ -69,6 +71,42 @@ pool.query('SELECT NOW()')
   });
 
 // -------------------------------------------------------------
+// Nodemailer Email Setup & Dispatcher
+// -------------------------------------------------------------
+const transporter = nodemailer.createTransport({
+  host: process.env.SMTP_HOST || '',
+  port: parseInt(process.env.SMTP_PORT || '587'),
+  secure: process.env.SMTP_SECURE === 'true',
+  auth: {
+    user: process.env.SMTP_USER || '',
+    pass: process.env.SMTP_PASS || '',
+  },
+});
+
+async function sendMailHelper(to, subject, text, html) {
+  if (!process.env.SMTP_HOST || !process.env.SMTP_USER) {
+    console.log("==================================================");
+    console.log(`[SMTP-SIMULATOR] Dispatching email to: ${to}`);
+    console.log(`Subject: ${subject}`);
+    console.log(`Body:\n${text}`);
+    console.log("==================================================");
+    return;
+  }
+  
+  try {
+    await transporter.sendMail({
+      from: `"AntiGravity Matrix" <${process.env.SMTP_USER}>`,
+      to,
+      subject,
+      text,
+      html,
+    });
+  } catch (err) {
+    console.error("SMTP failure dispatching authorization email:", err);
+  }
+}
+
+// -------------------------------------------------------------
 // REST API ROUTING
 // -------------------------------------------------------------
 
@@ -88,6 +126,12 @@ app.get('/api/setup', async (req, res) => {
         token_balance INT DEFAULT 500,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
+      
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_code VARCHAR(6);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_expires TIMESTAMP;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS is_verified BOOLEAN DEFAULT FALSE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_token VARCHAR(100);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_expires TIMESTAMP;
       
       CREATE TABLE IF NOT EXISTS tasks (
         id VARCHAR(50) PRIMARY KEY,
@@ -132,6 +176,8 @@ app.get('/api/setup', async (req, res) => {
 // User Registration Database Endpoint Route
 app.post('/api/auth/register', async (req, res) => {
   const { username, email, password } = req.body;
+  const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
+  const verificationExpires = new Date(Date.now() + 15 * 60 * 1000); // 15 mins
 
   if (useLocalDB) {
     const db = getLocalDB();
@@ -146,28 +192,110 @@ app.post('/api/auth/register', async (req, res) => {
       email,
       password: hashedPassword,
       token_balance: 500,
+      verification_code: verificationCode,
+      verification_expires: verificationExpires.toISOString(),
+      is_verified: false,
       created_at: new Date().toISOString()
     };
     db.users.push(newUser);
     saveLocalDB(db);
 
-    const token = jwt.sign({ id: newUser.id }, JWT_SECRET, { expiresIn: '7d' });
-    const userResponse = { id: newUser.id, username: newUser.username, email: newUser.email, token_balance: newUser.token_balance };
-    return res.status(201).json({ token, user: userResponse });
+    await sendMailHelper(
+      email,
+      "AntiGravity Node Verification Code",
+      `Your verification code is: ${verificationCode}\nIt expires in 15 minutes.`,
+      `<div style="font-family: monospace; background-color: #0b0f17; color: #ffffff; padding: 20px; border: 1px solid #1f2937; border-radius: 8px;">
+         <h2 style="color: #00ffcc; text-transform: uppercase; border-b: 1px solid #1f2937; padding-bottom: 10px;">Verification Authorization Required</h2>
+         <p style="font-size: 14px;">Enter the following authorization code to initialize your hacker node:</p>
+         <div style="font-size: 32px; font-weight: bold; letter-spacing: 4px; color: #00ffcc; margin: 20px 0; text-align: center;">${verificationCode}</div>
+         <p style="font-size: 11px; color: #6b7280;">This code expires in 15 minutes.</p>
+       </div>`
+    );
+
+    return res.status(201).json({ message: "Verification credentials dispatched to email." });
   }
 
   try {
     const hashedPassword = await bcrypt.hash(password, 10);
-    const result = await pool.query(
-      "INSERT INTO users (username, email, password) VALUES ($1, $2, $3) RETURNING id, username, email, token_balance",
-      [username, email, hashedPassword]
+    await pool.query(
+      `INSERT INTO users (username, email, password, verification_code, verification_expires, is_verified) 
+       VALUES ($1, $2, $3, $4, $5, FALSE)`,
+      [username, email, hashedPassword, verificationCode, verificationExpires]
     );
-    
-    const user = result.rows[0];
-    const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '7d' });
-    res.status(201).json({ token, user });
+
+    await sendMailHelper(
+      email,
+      "AntiGravity Node Verification Code",
+      `Your verification code is: ${verificationCode}\nIt expires in 15 minutes.`,
+      `<div style="font-family: monospace; background-color: #0b0f17; color: #ffffff; padding: 20px; border: 1px solid #1f2937; border-radius: 8px;">
+         <h2 style="color: #00ffcc; text-transform: uppercase; border-b: 1px solid #1f2937; padding-bottom: 10px;">Verification Authorization Required</h2>
+         <p style="font-size: 14px;">Enter the following authorization code to initialize your hacker node:</p>
+         <div style="font-size: 32px; font-weight: bold; letter-spacing: 4px; color: #00ffcc; margin: 20px 0; text-align: center;">${verificationCode}</div>
+         <p style="font-size: 11px; color: #6b7280;">This code expires in 15 minutes.</p>
+       </div>`
+    );
+
+    res.status(201).json({ message: "Verification credentials dispatched to email." });
   } catch (err) {
     res.status(400).json({ message: "Node validation error: Email or Username already allocated." });
+  }
+});
+
+// Verify Email Endpoint Route
+app.post('/api/auth/verify-email', async (req, res) => {
+  const { email, code } = req.body;
+
+  if (useLocalDB) {
+    const db = getLocalDB();
+    const userIndex = db.users.findIndex(u => u.email === email);
+    if (userIndex === -1) {
+      return res.status(400).json({ message: "User node mapping not found." });
+    }
+    const user = db.users[userIndex];
+    if (user.verification_code !== code) {
+      return res.status(400).json({ message: "Security Validation Error: Invalid code signature." });
+    }
+    if (new Date(user.verification_expires) < new Date()) {
+      return res.status(400).json({ message: "Security Validation Error: Code signature expired." });
+    }
+
+    user.is_verified = true;
+    user.verification_code = null;
+    user.verification_expires = null;
+    saveLocalDB(db);
+
+    const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '7d' });
+    return res.json({
+      token,
+      user: { id: user.id, username: user.username, email: user.email, token_balance: user.token_balance }
+    });
+  }
+
+  try {
+    const result = await pool.query("SELECT * FROM users WHERE email = $1", [email]);
+    if (result.rows.length === 0) {
+      return res.status(400).json({ message: "User node mapping not found." });
+    }
+    const user = result.rows[0];
+    if (user.verification_code !== code) {
+      return res.status(400).json({ message: "Security Validation Error: Invalid code signature." });
+    }
+    if (new Date(user.verification_expires) < new Date()) {
+      return res.status(400).json({ message: "Security Validation Error: Code signature expired." });
+    }
+
+    await pool.query(
+      "UPDATE users SET is_verified = TRUE, verification_code = NULL, verification_expires = NULL WHERE id = $1",
+      [user.id]
+    );
+
+    const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '7d' });
+    res.json({
+      token,
+      user: { id: user.id, username: user.username, email: user.email, token_balance: user.token_balance }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -180,6 +308,9 @@ app.post('/api/auth/login', async (req, res) => {
     const user = db.users.find(u => u.email === email);
     if (!user) {
       return res.status(401).json({ message: "Access Denied: Node mapping not found." });
+    }
+    if (!user.is_verified) {
+      return res.status(403).json({ message: "Verification Required: Complete authorization sequence." });
     }
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
@@ -199,6 +330,9 @@ app.post('/api/auth/login', async (req, res) => {
     }
     
     const user = result.rows[0];
+    if (!user.is_verified) {
+      return res.status(403).json({ message: "Verification Required: Complete authorization sequence." });
+    }
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
       return res.status(401).json({ message: "Access Denied: Crypto Signature signature error." });
@@ -209,6 +343,96 @@ app.post('/api/auth/login', async (req, res) => {
       token,
       user: { id: user.id, username: user.username, email: user.email, token_balance: user.token_balance }
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Forgot Password Endpoint
+app.post('/api/auth/forgot-password', async (req, res) => {
+  const { email } = req.body;
+  const token = crypto.randomBytes(20).toString('hex');
+  const expires = new Date(Date.now() + 3600000); // 1 hour
+
+  if (useLocalDB) {
+    const db = getLocalDB();
+    const userIndex = db.users.findIndex(u => u.email === email);
+    if (userIndex === -1) {
+      return res.status(400).json({ error: "No node allocated to this email." });
+    }
+    db.users[userIndex].reset_token = token;
+    db.users[userIndex].reset_expires = expires.toISOString();
+    saveLocalDB(db);
+  } else {
+    try {
+      const result = await pool.query(
+        "UPDATE users SET reset_token = $1, reset_expires = $2 WHERE email = $3 RETURNING id",
+        [token, expires, email]
+      );
+      if (result.rows.length === 0) {
+        return res.status(400).json({ error: "No node allocated to this email." });
+      }
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
+  const resetLink = `https://happy-klwr.vercel.app/?resetToken=${token}`;
+  await sendMailHelper(
+    email,
+    "AntiGravity Password Reset Link",
+    `Reset your password here: ${resetLink}\nThis link expires in 1 hour.`,
+    `<div style="font-family: monospace; background-color: #0b0f17; color: #ffffff; padding: 20px; border: 1px solid #1f2937; border-radius: 8px;">
+       <h2 style="color: #00ffcc; text-transform: uppercase; border-b: 1px solid #1f2937; padding-bottom: 10px;">Security Override Request</h2>
+       <p style="font-size: 14px;">A password reset sequence has been requested for your node. Click the authorization link below to override credentials:</p>
+       <div style="margin: 30px 0; text-align: center;">
+         <a href="${resetLink}" style="background-color: #00ffcc; color: #000000; font-weight: bold; text-decoration: none; padding: 12px 25px; border-radius: 5px; text-transform: uppercase; display: inline-block;">Authorize Credentials Override</a>
+       </div>
+       <p style="font-size: 11px; color: #6b7280;">This override link expires in 1 hour.</p>
+     </div>`
+  );
+
+  res.json({ message: "Recovery credentials dispatched to email." });
+});
+
+// Reset Password Endpoint
+app.post('/api/auth/reset-password', async (req, res) => {
+  const { token, newPassword } = req.body;
+  const hashedPassword = await bcrypt.hash(newPassword, 10);
+
+  if (useLocalDB) {
+    const db = getLocalDB();
+    const userIndex = db.users.findIndex(u => u.reset_token === token);
+    if (userIndex === -1) {
+      return res.status(400).json({ error: "Invalid or expired recovery token." });
+    }
+    const user = db.users[userIndex];
+    if (new Date(user.reset_expires) < new Date()) {
+      return res.status(400).json({ error: "Recovery token has expired." });
+    }
+    
+    db.users[userIndex].password = hashedPassword;
+    db.users[userIndex].reset_token = null;
+    db.users[userIndex].reset_expires = null;
+    saveLocalDB(db);
+    return res.json({ message: "Node access credentials updated successfully." });
+  }
+
+  try {
+    const userRes = await pool.query("SELECT * FROM users WHERE reset_token = $1", [token]);
+    if (userRes.rows.length === 0) {
+      return res.status(400).json({ error: "Invalid or expired recovery token." });
+    }
+    const user = userRes.rows[0];
+    if (new Date(user.reset_expires) < new Date()) {
+      return res.status(400).json({ error: "Recovery token has expired." });
+    }
+
+    await pool.query(
+      "UPDATE users SET password = $1, reset_token = null, reset_expires = null WHERE id = $2",
+      [hashedPassword, user.id]
+    );
+    res.json({ message: "Node access credentials updated successfully." });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
